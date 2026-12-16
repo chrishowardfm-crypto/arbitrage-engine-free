@@ -1,3 +1,4 @@
+# Build the React dashboard, then serve it from the FastAPI application.
 FROM node:24-alpine AS frontend
 WORKDIR /build
 COPY frontend/package*.json ./
@@ -6,15 +7,20 @@ COPY frontend/ ./
 RUN npm run build
 
 FROM python:3.12-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FRONTEND_DIST=/srv/frontend/dist PYTHONPATH=/srv/backend
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    FRONTEND_DIST=/srv/frontend/dist \
+    PYTHONPATH=/srv/backend \
+    PORT=10000
 WORKDIR /srv/backend
 ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY backend/requirements.lock ./
-RUN pip install --no-cache-dir --require-hashes --index-url "$PIP_INDEX_URL" -r requirements.lock && useradd --uid 10001 --create-home arb
+RUN pip install --no-cache-dir --require-hashes --index-url "$PIP_INDEX_URL" -r requirements.lock \
+    && useradd --uid 10001 --create-home arb
 COPY backend/ ./
 COPY scripts/ /srv/scripts/
 COPY --from=frontend /build/dist /srv/frontend/dist
 RUN chown -R arb:arb /srv
 USER arb
-EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EXPOSE 10000
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}"]
