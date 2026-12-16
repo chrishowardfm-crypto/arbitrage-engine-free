@@ -23,6 +23,8 @@ class Settings(BaseSettings):
         "http://localhost:5173,http://localhost:8000,http://127.0.0.1:5173,http://127.0.0.1:8000"
     )
     public_read_enabled: bool = False
+    allow_ephemeral_sqlite: bool = False
+    embedded_workers: bool = False
     build_version: str = Field(
         default="development",
         validation_alias=AliasChoices("RENDER_GIT_COMMIT", "BUILD_VERSION", "build_version"),
@@ -59,8 +61,16 @@ class Settings(BaseSettings):
                 raise ValueError("Production requires ADMIN_PASSWORD_HASH and SESSION_SECRET")
             if len(self.session_secret.get_secret_value()) < 32:
                 raise ValueError("SESSION_SECRET must contain at least 32 characters")
-            if not self.database_url.startswith(("postgresql", "postgres")):
-                raise ValueError("Production requires PostgreSQL and explicit migrations")
+            postgres_database = self.database_url.startswith(("postgresql", "postgres"))
+            demo_sqlite = (
+                self.database_url.startswith("sqlite")
+                and self.allow_ephemeral_sqlite
+                and self.data_mode == "demo"
+            )
+            if not (postgres_database or demo_sqlite):
+                raise ValueError(
+                    "Production requires PostgreSQL, or explicitly enabled ephemeral SQLite in demo mode"
+                )
             if not self.admin_password_hash.get_secret_value().startswith("$argon2id$"):
                 raise ValueError("ADMIN_PASSWORD_HASH must be an Argon2id hash")
             if any(not x.startswith("https://") for x in self.origins):
@@ -83,6 +93,8 @@ class Settings(BaseSettings):
             raise ValueError("Request budget or monitored universe exceeds supported limits")
         if self.btc_discovery_interval_seconds < 2:
             raise ValueError("Bitcoin reference discovery must not poll faster than two seconds")
+        if self.embedded_workers and self.data_mode != "demo":
+            raise ValueError("EMBEDDED_WORKERS_REQUIRE_DEMO_MODE")
         return self
 
     @property

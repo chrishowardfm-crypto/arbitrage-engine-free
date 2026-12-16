@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api import auth_router, router
 from app.config import Settings, get_settings
-from app.db import create_database
+from app.db import Base, create_database
 from app.store import Store
 from app.telemetry import LATENCY, configure_logging
 from app.validation_api import router as validation_router
@@ -120,9 +121,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with sessions() as session:
                 await session.execute(text("SELECT 1"))
                 result["database"] = "healthy"
-                revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
-                result["schema"] = str(revision or "unavailable")
-                result["ready"] = revision == "93ad7c201b46"
+                if config.async_database_url.startswith("sqlite"):
+                    # Free Render services have ephemeral filesystems. In demo mode,
+                    # create the schema at startup instead of requiring PostgreSQL/Alembic.
+                    result["schema"] = "sqlite-demo-schema"
+                    result["ready"] = True
+                else:
+                    revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
+                    result["schema"] = str(revision or "unavailable")
+                    result["ready"] = revision == "93ad7c201b46"
         except (SQLAlchemyError, OSError, TimeoutError):
             log.error("dependency_failed", error_code="DATABASE_OR_MIGRATION_UNAVAILABLE")
         if redis:
@@ -141,13 +148,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        worker_tasks: list[asyncio.Task[None]] = []
         try:
+            if config.async_database_url.startswith("sqlite"):
+                async with engine.begin() as connection:
+                    await connection.run_sync(Base.metadata.create_all)
             status = await dependencies()
             if not status["ready"]:
                 raise RuntimeError("MIGRATIONS_OR_DEPENDENCIES_NOT_READY")
             await store.initialize()
+            if config.embedded_workers:
+                # Render Free does not offer separately billed background workers.
+                # Run the project's demo-mode worker roles inside this single web process.
+                from app.workers import role_runner
+
+                worker_tasks = [
+                    asyncio.create_task(role_runner(role, store, config), name=f"embedded-{role}")
+                    for role in ("market-data", "analysis", "maintenance")
+                ]
             yield
         finally:
+            for task in worker_tasks:
+                task.cancel()
+            if worker_tasks:
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
             try:
                 if redis:
                     await redis.aclose()
